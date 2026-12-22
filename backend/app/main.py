@@ -7,6 +7,8 @@ from pydantic import BaseModel, EmailStr
 from typing import List, Optional
 from .security import hash_password, verify_password, create_token, require_roles
 
+from app.reports import router as reports_router
+
 app = FastAPI(title="Compta Niger API (SYSCOHADA)")
 
 app.add_middleware(
@@ -159,3 +161,5 @@ def post_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPTABL
         )
         conn.commit()
         return {"id": entry_id, "entry_number": entry_number, "status": "POSTED"}
+
+app.include_router(reports_router)

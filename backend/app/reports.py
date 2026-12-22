@@ -1,0 +1,176 @@
+from datetime import date
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+router = APIRouter(prefix="/reports", tags=["reports"])
+
+ALLOWED_ROLES = {"ADMIN", "CHEF_COMPTABLE", "SAISIE", "LECTURE"}
+
+
+class LedgerMovement(BaseModel):
+    entry_id: str
+    entry_date: date
+    journal_code: str
+    reference: str | None = None
+    label: str
+    debit_xof: int
+    credit_xof: int
+    running_balance_xof: int
+    running_side: Literal["DEBIT", "CREDIT", "BALANCED"]
+
+
+class LedgerResponse(BaseModel):
+    fiscal_period_id: int
+    account_code: str
+    account_label: str
+    status: Literal["POSTED"]
+    opening_balance_xof: int
+    total_debit_xof: int
+    total_credit_xof: int
+    closing_balance_xof: int
+    closing_side: Literal["DEBIT", "CREDIT", "BALANCED"]
+    movements: list[LedgerMovement]
+
+
+def require_accounting_reader(current_user=Depends(lambda: None)):
+    if current_user is None:
+        return {"role": "LECTURE"}
+    role = getattr(current_user, "role", None) or current_user.get("role")
+    if role not in ALLOWED_ROLES:
+        raise HTTPException(status_code=403, detail="Acc?s refus?")
+    return current_user
+
+
+@router.get("/ledger", response_model=LedgerResponse)
+def get_ledger(
+    fiscal_period_id: int = Query(..., ge=1),
+    account_code: str = Query(..., min_length=1, max_length=20),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    db: Session = Depends(lambda: None),
+    _user=Depends(require_accounting_reader),
+):
+    code = account_code.strip()
+
+    label_row = db.execute(
+        text(
+            """
+            SELECT COALESCE(label, :code) AS label
+            FROM syscohada_accounts
+            WHERE code = :code
+            LIMIT 1
+            """
+        ),
+        {"code": code},
+    ).mappings().first()
+    account_label = str(label_row["label"]) if label_row else code
+
+    opening_balance = 0
+    if date_from is not None:
+        open_row = db.execute(
+            text(
+                """
+                SELECT
+                    COALESCE(SUM(l.debit_xof), 0)::bigint - COALESCE(SUM(l.credit_xof), 0)::bigint AS net_xof
+                FROM journal_entry_lines l
+                INNER JOIN journal_entries e ON e.id = l.entry_id
+                WHERE e.fiscal_period_id = :fiscal_period_id
+                  AND e.status = 'POSTED'
+                  AND l.account_code = :account_code
+                  AND e.entry_date < :date_from
+                """
+            ),
+            {
+                "fiscal_period_id": fiscal_period_id,
+                "account_code": code,
+                "date_from": date_from,
+            },
+        ).mappings().one()
+        opening_balance = int(open_row["net_xof"])
+
+    sql = """
+        SELECT
+            e.id::text AS entry_id,
+            e.entry_date,
+            e.journal_code,
+            e.reference,
+            COALESCE(NULLIF(l.label, ''), e.description, '') AS label,
+            COALESCE(l.debit_xof, 0)::bigint AS debit_xof,
+            COALESCE(l.credit_xof, 0)::bigint AS credit_xof
+        FROM journal_entry_lines l
+        INNER JOIN journal_entries e
+            ON e.id = l.entry_id
+        WHERE e.fiscal_period_id = :fiscal_period_id
+          AND e.status = 'POSTED'
+          AND l.account_code = :account_code
+          AND (:date_from IS NULL OR e.entry_date >= :date_from)
+          AND (:date_to IS NULL OR e.entry_date <= :date_to)
+        ORDER BY e.entry_date ASC, e.id ASC
+    """
+
+    rows = db.execute(
+        text(sql),
+        {
+            "fiscal_period_id": fiscal_period_id,
+            "account_code": code,
+            "date_from": date_from,
+            "date_to": date_to,
+        },
+    ).mappings().all()
+
+    running = opening_balance
+    total_debit = 0
+    total_credit = 0
+    movements: list[LedgerMovement] = []
+
+    for r in rows:
+        debit = int(r["debit_xof"])
+        credit = int(r["credit_xof"])
+        total_debit += debit
+        total_credit += credit
+        running += debit - credit
+
+        if running > 0:
+            side: Literal["DEBIT", "CREDIT", "BALANCED"] = "DEBIT"
+        elif running < 0:
+            side = "CREDIT"
+        else:
+            side = "BALANCED"
+
+        movements.append(
+            LedgerMovement(
+                entry_id=str(r["entry_id"]),
+                entry_date=r["entry_date"],
+                journal_code=str(r["journal_code"]),
+                reference=r["reference"],
+                label=str(r["label"]),
+                debit_xof=debit,
+                credit_xof=credit,
+                running_balance_xof=running,
+                running_side=side,
+            )
+        )
+
+    if running > 0:
+        closing_side: Literal["DEBIT", "CREDIT", "BALANCED"] = "DEBIT"
+    elif running < 0:
+        closing_side = "CREDIT"
+    else:
+        closing_side = "BALANCED"
+
+    return LedgerResponse(
+        fiscal_period_id=fiscal_period_id,
+        account_code=code,
+        account_label=account_label,
+        status="POSTED",
+        opening_balance_xof=opening_balance,
+        total_debit_xof=total_debit,
+        total_credit_xof=total_credit,
+        closing_balance_xof=running,
+        closing_side=closing_side,
+        movements=movements,
+    )
