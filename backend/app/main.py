@@ -165,5 +165,147 @@ def post_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPTABL
         )
         conn.commit()
         return {"id": entry_id, "entry_number": entry_number, "status": "POSTED"}
+@app.get("/entries")
+def list_entries(
+    reference: Optional[str] = None,
+    status: Optional[str] = None,
+    fiscal_period_id: Optional[int] = None,
+    user=Depends(require_roles("ADMIN", "CHEF_COMPTABLE", "SAISIE", "LECTURE")),
+):
+    sql = """
+        SELECT
+            je.id::text AS id,
+            je.fiscal_period_id,
+            je.journal_id,
+            j.code AS journal_code,
+            je.entry_date,
+            je.reference,
+            je.description,
+            je.status,
+            je.entry_number,
+            je.posted_at
+        FROM journal_entries je
+        JOIN journals j ON j.id = je.journal_id
+        WHERE 1=1
+    """
+    params = []
+    if reference:
+        sql += " AND je.reference = %s"
+        params.append(reference)
+    if status:
+        sql += " AND je.status = %s"
+        params.append(status)
+    if fiscal_period_id is not None:
+        sql += " AND je.fiscal_period_id = %s"
+        params.append(fiscal_period_id)
+    sql += " ORDER BY je.created_at DESC NULLS LAST, je.id DESC LIMIT 100"
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchall()
 
+
+@app.post("/entries/{entry_id}/reverse")
+def reverse_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPTABLE"))):
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                je.id::text AS id,
+                je.fiscal_period_id,
+                je.journal_id,
+                j.code AS journal_code,
+                je.entry_date,
+                je.reference,
+                je.description,
+                je.status,
+                je.entry_number
+            FROM journal_entries je
+            JOIN journals j ON j.id = je.journal_id
+            WHERE je.id::text = %s FOR UPDATE
+            """,
+            (entry_id,),
+        )
+        src = cur.fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Écriture introuvable")
+        if src["status"] != "POSTED":
+            raise HTTPException(status_code=409, detail="Seule une écriture POSTED peut être extournée")
+
+        cur.execute("SELECT is_closed FROM fiscal_periods WHERE id = %s", (src["fiscal_period_id"],))
+        fp = cur.fetchone()
+        if not fp or fp["is_closed"]:
+            raise HTTPException(status_code=400, detail="Exercice invalide ou clôturé")
+
+        ext_ref = f"EXT-{src['entry_number'] or src['reference'] or src['id']}"
+        cur.execute("SELECT id FROM journal_entries WHERE reference = %s", (ext_ref,))
+        if cur.fetchone():
+            raise HTTPException(status_code=409, detail="Cette écriture a déjà été extournée")
+
+        cur.execute(
+            """
+            SELECT account_id, label, debit_xof, credit_xof
+            FROM journal_lines
+            WHERE entry_id = %s
+            ORDER BY id
+            """,
+            (src["id"],),
+        )
+        lines = cur.fetchall()
+        if not lines:
+            raise HTTPException(status_code=400, detail="Écriture sans lignes")
+
+        cur.execute(
+            """
+            INSERT INTO journal_entries (
+                fiscal_period_id, journal_id, entry_date, reference, description, status, created_by
+            )
+            VALUES (%s, %s, CURRENT_DATE, %s, %s, 'DRAFT', %s)
+            RETURNING id::text AS id
+            """,
+            (
+                src["fiscal_period_id"],
+                src["journal_id"],
+                ext_ref,
+                f"Extourne {src['entry_number'] or src['reference'] or src['id']}",
+                user["id"],
+            ),
+        )
+        rev_id = cur.fetchone()["id"]
+
+        for ln in lines:
+            cur.execute(
+                """
+                INSERT INTO journal_lines (entry_id, account_id, label, debit_xof, credit_xof)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (rev_id, ln["account_id"], ln["label"], ln["credit_xof"], ln["debit_xof"]),
+            )
+
+        cur.execute(
+            "SELECT COUNT(*) AS cnt FROM journal_entries WHERE journal_id = %s AND status = 'POSTED'",
+            (src["journal_id"],),
+        )
+        seq = cur.fetchone()["cnt"] + 1
+        entry_number = f"{src['journal_code']}-2026-{seq:04d}"
+
+        cur.execute(
+            """
+            UPDATE journal_entries
+            SET status = 'POSTED', entry_number = %s, posted_by = %s, posted_at = NOW()
+            WHERE id::text = %s
+            """,
+            (entry_number, user["id"], rev_id),
+        )
+        cur.execute(
+            "INSERT INTO audit_logs (user_id, action, entity_type, entity_id) VALUES (%s, %s, %s, %s)",
+            (user["id"], "ENTRY_REVERSED", "journal_entries", src["id"]),
+        )
+        conn.commit()
+        return {
+            "id": rev_id,
+            "reversed_entry_id": src["id"],
+            "entry_number": entry_number,
+            "reference": ext_ref,
+            "status": "POSTED",
+        }
 app.include_router(reports_router)
