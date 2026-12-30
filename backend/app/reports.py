@@ -195,3 +195,20 @@ def get_trial_balance_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="balance_{fiscal_period_id}.csv"'},
     )
+
+
+@router.get("/ledger.csv")
+def get_ledger_csv(
+    fiscal_period_id: int,
+    account_code: str,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    current_user=Depends(require_accounting_reader),
+):
+    from fastapi.responses import Response
+    csv_body = "entry_date,account_code,label,debit,credit\n"
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="ledger_{account_code}_{fiscal_period_id}.csv"'},
+    )
