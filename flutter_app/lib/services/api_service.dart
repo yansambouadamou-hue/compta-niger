@@ -105,4 +105,43 @@ class ApiService {
     }
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
+
+  Future<List<int>> downloadTrialBalanceCsv({
+    required int fiscalPeriodId,
+    int? classFilter,
+    String? accountPrefix,
+  }) async {
+    final query = <String, String>{
+      'fiscal_period_id': fiscalPeriodId.toString(),
+      if (classFilter != null) 'class_filter': classFilter.toString(),
+      if (accountPrefix != null && accountPrefix.trim().isNotEmpty)
+        'account_prefix': accountPrefix.trim(),
+    };
+    final uri = Uri.parse('$baseUrl/reports/trial-balance.csv').replace(queryParameters: query);
+    final res = await http.get(uri, headers: {'Authorization': 'Bearer $_token'});
+    if (res.statusCode != 200) {
+      throw Exception('Export CSV balance impossible (${res.statusCode}): ${res.body}');
+    }
+    return res.bodyBytes;
+  }
+
+  Future<List<int>> downloadLedgerCsv({
+    required int fiscalPeriodId,
+    required String accountCode,
+    String? dateFrom,
+    String? dateTo,
+  }) async {
+    final query = <String, String>{
+      'fiscal_period_id': fiscalPeriodId.toString(),
+      'account_code': accountCode.trim(),
+      if (dateFrom != null && dateFrom.trim().isNotEmpty) 'date_from': dateFrom.trim(),
+      if (dateTo != null && dateTo.trim().isNotEmpty) 'date_to': dateTo.trim(),
+    };
+    final uri = Uri.parse('$baseUrl/reports/ledger.csv').replace(queryParameters: query);
+    final res = await http.get(uri, headers: {'Authorization': 'Bearer $_token'});
+    if (res.statusCode != 200) {
+      throw Exception('Export CSV grand livre impossible (${res.statusCode}): ${res.body}');
+    }
+    return res.bodyBytes;
+  }
 }

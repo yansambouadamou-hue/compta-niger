@@ -1,4 +1,5 @@
-﻿import 'package:flutter/material.dart';
+import 'services/web_download.dart';
+import 'package:flutter/material.dart';
 import 'services/api_service.dart';
 
 const String kApiBaseUrl = 'https://compta-niger.up.railway.app';
@@ -430,6 +431,11 @@ class _BalanceTabState extends State<BalanceTab> {
               ),
               SizedBox(width: 170, child: TextField(controller: _prefixCtrl, decoration: const InputDecoration(labelText: 'Pr?fixe compte'))),
               FilledButton.icon(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh), label: Text(_loading ? 'Chargement...' : 'Actualiser')),
+              OutlinedButton.icon(
+                onPressed: _loading ? null : _exportCsv,
+                icon: const Icon(Icons.download),
+                label: const Text('Export CSV'),
+              ),
             ],
           ),
           const SizedBox(height: 12),
@@ -481,5 +487,18 @@ class _BalanceTabState extends State<BalanceTab> {
         ],
       ),
     );
+  }
+  Future<void> _exportCsv() async {
+    final periodId = int.tryParse(_periodCtrl.text.trim()) ?? 1;
+    try {
+      final bytes = await widget.api.downloadTrialBalanceCsv(
+        fiscalPeriodId: periodId,
+        classFilter: _classFilter,
+        accountPrefix: _prefixCtrl.text,
+      );
+      await saveBytesAsFile(bytes, 'balance_syscohada_ex_$periodId.csv');
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    }
   }
 }
