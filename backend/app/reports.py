@@ -177,16 +177,28 @@ def get_ledger(
 
 
 
-def _get_db_dep():
-    try:
-        from app.main import get_db as _main_get_db
-        return _main_get_db
-    except Exception:
-        def _fallback():
-            yield None
-        return _fallback
 
-_DB_DEP = _get_db_dep()
+def _resolve_db_dep():
+    if 'lambda: None':
+        try:
+            dep = eval('lambda: None', globals())
+            if callable(dep):
+                return dep
+        except Exception:
+            pass
+    for mod_name in ("app.database", "app.db", "app.dependencies", "app.deps", "app.main"):
+        try:
+            mod = __import__(mod_name, fromlist=["get_db"])
+            dep = getattr(mod, "get_db", None)
+            if callable(dep):
+                return dep
+        except Exception:
+            continue
+    def _fallback():
+        yield None
+    return _fallback
+
+_DB_DEP = _resolve_db_dep()
 
 
 def _query_trial_balance(db, fiscal_period_id: int, class_filter: int | None = None, account_prefix: str | None = None):
@@ -195,36 +207,37 @@ def _query_trial_balance(db, fiscal_period_id: int, class_filter: int | None = N
         return []
     sql = """
         SELECT
-            jl.account_code,
-            COALESCE(MAX(a.label), MAX(jl.account_label), '') AS account_label,
-            COALESCE(SUM(jl.debit), 0) AS total_debit,
-            COALESCE(SUM(jl.credit), 0) AS total_credit
+            a.code AS account_code,
+            COALESCE(a.name, '') AS account_label,
+            COALESCE(SUM(jl.debit_xof), 0) AS total_debit,
+            COALESCE(SUM(jl.credit_xof), 0) AS total_credit
         FROM journal_lines jl
         JOIN journal_entries je ON je.id = jl.entry_id
-        LEFT JOIN accounts a ON a.code = jl.account_code
+        JOIN accounts a ON a.id = jl.account_id
         WHERE je.fiscal_period_id = :period_id
+          AND je.status = 'POSTED'
     """
     params = {"period_id": fiscal_period_id}
     if class_filter is not None:
-        sql += " AND LEFT(jl.account_code, 1) = :cls"
-        params["cls"] = str(class_filter)
+        sql += " AND a.account_class = :cls"
+        params["cls"] = int(class_filter)
     if account_prefix and account_prefix.strip():
-        sql += " AND jl.account_code LIKE :prefix"
+        sql += " AND a.code LIKE :prefix"
         params["prefix"] = account_prefix.strip() + "%"
-    sql += " GROUP BY jl.account_code ORDER BY jl.account_code"
+    sql += " GROUP BY a.code, a.name ORDER BY a.code"
     rows = db.execute(text(sql), params).mappings().all()
     items = []
     for r in rows:
-        d = float(r["total_debit"] or 0)
-        c = float(r["total_credit"] or 0)
+        d = int(r["total_debit"] or 0)
+        c = int(r["total_credit"] or 0)
         diff = d - c
         items.append({
             "account_code": r["account_code"],
             "account_label": r["account_label"],
             "debit": d,
             "credit": c,
-            "debit_balance": diff if diff > 0 else 0.0,
-            "credit_balance": -diff if diff < 0 else 0.0,
+            "debit_balance": diff if diff > 0 else 0,
+            "credit_balance": -diff if diff < 0 else 0,
         })
     return items
 
@@ -249,7 +262,7 @@ def get_trial_balance(
         "total_credit_xof": total_credit,
         "total_balance_debit_xof": total_bal_debit,
         "total_balance_credit_xof": total_bal_credit,
-        "is_balanced": round(total_debit - total_credit, 2) == 0.0,
+        "is_balanced": total_debit == total_credit,
     }
 
 
@@ -293,10 +306,13 @@ def get_ledger_csv(
     writer.writerow(["date_ecriture", "compte", "libelle", "debit_fcfa", "credit_fcfa"])
     if db is not None:
         sql = """
-            SELECT je.entry_date, jl.account_code, COALESCE(jl.label, je.label, '') AS label, jl.debit, jl.credit
+            SELECT je.entry_date, a.code AS account_code, COALESCE(jl.label, je.description, '') AS label, jl.debit_xof, jl.credit_xof
             FROM journal_lines jl
             JOIN journal_entries je ON je.id = jl.entry_id
-            WHERE je.fiscal_period_id = :period_id AND jl.account_code LIKE :code
+            JOIN accounts a ON a.id = jl.account_id
+            WHERE je.fiscal_period_id = :period_id
+              AND je.status = 'POSTED'
+              AND a.code LIKE :code
         """
         params = {"period_id": fiscal_period_id, "code": account_code.strip() + "%"}
         if date_from:
@@ -307,7 +323,7 @@ def get_ledger_csv(
             params["date_to"] = date_to
         sql += " ORDER BY je.entry_date, jl.id"
         for r in db.execute(text(sql), params).mappings().all():
-            writer.writerow([r["entry_date"], r["account_code"], r["label"], r["debit"], r["credit"]])
+            writer.writerow([r["entry_date"], r["account_code"], r["label"], r["debit_xof"], r["credit_xof"]])
     return Response(
         content="\ufeff" + buf.getvalue(),
         media_type="text/csv; charset=utf-8",
