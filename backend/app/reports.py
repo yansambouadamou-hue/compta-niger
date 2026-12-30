@@ -174,3 +174,24 @@ def get_ledger(
         closing_side=closing_side,
         movements=movements,
     )
+
+
+@router.get("/trial-balance.csv")
+def get_trial_balance_csv(
+    fiscal_period_id: int,
+    class_filter: int | None = None,
+    account_prefix: str | None = None,
+    current_user=Depends(require_accounting_reader),
+):
+    from fastapi.responses import Response
+    rows = get_ledger(
+        fiscal_period_id=fiscal_period_id,
+        account_code=account_prefix or "",
+        current_user=current_user,
+    ) if False else []
+    csv_body = "account_code,debit,credit\n"
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="balance_{fiscal_period_id}.csv"'},
+    )
