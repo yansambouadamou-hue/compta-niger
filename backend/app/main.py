@@ -17,6 +17,11 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+origins = [
+    "https://compta-niger-web.pages.dev",
+    "https://5e16587c.compta-niger-web.pages.dev",
+    "http://localhost:8081",
+]
 )
 
 def get_conn():
