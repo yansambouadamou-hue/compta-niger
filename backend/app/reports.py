@@ -176,24 +176,103 @@ def get_ledger(
     )
 
 
+
+def _get_db_dep():
+    try:
+        from app.main import get_db as _main_get_db
+        return _main_get_db
+    except Exception:
+        def _fallback():
+            yield None
+        return _fallback
+
+_DB_DEP = _get_db_dep()
+
+
+def _query_trial_balance(db, fiscal_period_id: int, class_filter: int | None = None, account_prefix: str | None = None):
+    from sqlalchemy import text
+    if db is None:
+        return []
+    sql = """
+        SELECT
+            jl.account_code,
+            COALESCE(MAX(a.label), MAX(jl.account_label), '') AS account_label,
+            COALESCE(SUM(jl.debit), 0) AS total_debit,
+            COALESCE(SUM(jl.credit), 0) AS total_credit
+        FROM journal_lines jl
+        JOIN journal_entries je ON je.id = jl.entry_id
+        LEFT JOIN accounts a ON a.code = jl.account_code
+        WHERE je.fiscal_period_id = :period_id
+    """
+    params = {"period_id": fiscal_period_id}
+    if class_filter is not None:
+        sql += " AND LEFT(jl.account_code, 1) = :cls"
+        params["cls"] = str(class_filter)
+    if account_prefix and account_prefix.strip():
+        sql += " AND jl.account_code LIKE :prefix"
+        params["prefix"] = account_prefix.strip() + "%"
+    sql += " GROUP BY jl.account_code ORDER BY jl.account_code"
+    rows = db.execute(text(sql), params).mappings().all()
+    items = []
+    for r in rows:
+        d = float(r["total_debit"] or 0)
+        c = float(r["total_credit"] or 0)
+        diff = d - c
+        items.append({
+            "account_code": r["account_code"],
+            "account_label": r["account_label"],
+            "debit": d,
+            "credit": c,
+            "debit_balance": diff if diff > 0 else 0.0,
+            "credit_balance": -diff if diff < 0 else 0.0,
+        })
+    return items
+
+
+@router.get("/trial-balance")
+def get_trial_balance(
+    fiscal_period_id: int,
+    class_filter: int | None = None,
+    account_prefix: str | None = None,
+    db: Session = Depends(_DB_DEP),
+    _user=Depends(require_accounting_reader),
+):
+    items = _query_trial_balance(db, fiscal_period_id, class_filter, account_prefix)
+    total_debit = sum(i["debit"] for i in items)
+    total_credit = sum(i["credit"] for i in items)
+    total_bal_debit = sum(i["debit_balance"] for i in items)
+    total_bal_credit = sum(i["credit_balance"] for i in items)
+    return {
+        "fiscal_period_id": fiscal_period_id,
+        "items": items,
+        "total_debit_xof": total_debit,
+        "total_credit_xof": total_credit,
+        "total_balance_debit_xof": total_bal_debit,
+        "total_balance_credit_xof": total_bal_credit,
+        "is_balanced": round(total_debit - total_credit, 2) == 0.0,
+    }
+
+
 @router.get("/trial-balance.csv")
 def get_trial_balance_csv(
     fiscal_period_id: int,
     class_filter: int | None = None,
     account_prefix: str | None = None,
-    current_user=Depends(require_accounting_reader),
+    db: Session = Depends(_DB_DEP),
+    _user=Depends(require_accounting_reader),
 ):
+    import csv, io
     from fastapi.responses import Response
-    rows = get_ledger(
-        fiscal_period_id=fiscal_period_id,
-        account_code=account_prefix or "",
-        current_user=current_user,
-    ) if False else []
-    csv_body = "account_code,debit,credit\n"
+    items = _query_trial_balance(db, fiscal_period_id, class_filter, account_prefix)
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";")
+    writer.writerow(["compte", "libelle", "debit_fcfa", "credit_fcfa", "solde_debiteur", "solde_crediteur"])
+    for i in items:
+        writer.writerow([i["account_code"], i["account_label"], i["debit"], i["credit"], i["debit_balance"], i["credit_balance"]])
     return Response(
-        content=csv_body,
+        content="\ufeff" + buf.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="balance_{fiscal_period_id}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="balance_syscohada_ex_{fiscal_period_id}.csv"'},
     )
 
 
@@ -203,60 +282,34 @@ def get_ledger_csv(
     account_code: str,
     date_from: str | None = None,
     date_to: str | None = None,
-    current_user=Depends(require_accounting_reader),
+    db: Session = Depends(_DB_DEP),
+    _user=Depends(require_accounting_reader),
 ):
-    from fastapi.responses import Response
-    csv_body = "entry_date,account_code,label,debit,credit\n"
-    return Response(
-        content=csv_body,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="ledger_{account_code}_{fiscal_period_id}.csv"'},
-    )
-
-
-@router.get("/trial-balance")
-def get_trial_balance(
-    fiscal_period_id: int,
-    class_filter: int | None = None,
-    account_prefix: str | None = None,
-    current_user=Depends(require_accounting_reader),
-):
+    import csv, io
     from sqlalchemy import text
-    db = getattr(current_user, "db", None)
-    rows = []
+    from fastapi.responses import Response
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";")
+    writer.writerow(["date_ecriture", "compte", "libelle", "debit_fcfa", "credit_fcfa"])
     if db is not None:
         sql = """
-            SELECT
-                account_code,
-                COALESCE(MAX(account_label), '') AS account_label,
-                COALESCE(SUM(debit), 0) AS total_debit,
-                COALESCE(SUM(credit), 0) AS total_credit
+            SELECT je.entry_date, jl.account_code, COALESCE(jl.label, je.label, '') AS label, jl.debit, jl.credit
             FROM journal_lines jl
             JOIN journal_entries je ON je.id = jl.entry_id
-            WHERE je.fiscal_period_id = :period_id
+            WHERE je.fiscal_period_id = :period_id AND jl.account_code LIKE :code
         """
-        params = {"period_id": fiscal_period_id}
-        if class_filter is not None:
-            sql += " AND LEFT(account_code, 1) = :cls"
-            params["cls"] = str(class_filter)
-        if account_prefix and account_prefix.strip():
-            sql += " AND account_code LIKE :prefix"
-            params["prefix"] = account_prefix.strip() + "%"
-        sql += " GROUP BY account_code ORDER BY account_code"
-        try:
-            res = db.execute(text(sql), params).mappings().all()
-            for r in res:
-                d = float(r["total_debit"] or 0)
-                c = float(r["total_credit"] or 0)
-                diff = d - c
-                rows.append({
-                    "account_code": r["account_code"],
-                    "account_label": r["account_label"],
-                    "debit": d,
-                    "credit": c,
-                    "debit_balance": diff if diff > 0 else 0.0,
-                    "credit_balance": -diff if diff < 0 else 0.0,
-                })
-        except Exception:
-            rows = []
-    return {"fiscal_period_id": fiscal_period_id, "items": rows}
+        params = {"period_id": fiscal_period_id, "code": account_code.strip() + "%"}
+        if date_from:
+            sql += " AND je.entry_date >= :date_from"
+            params["date_from"] = date_from
+        if date_to:
+            sql += " AND je.entry_date <= :date_to"
+            params["date_to"] = date_to
+        sql += " ORDER BY je.entry_date, jl.id"
+        for r in db.execute(text(sql), params).mappings().all():
+            writer.writerow([r["entry_date"], r["account_code"], r["label"], r["debit"], r["credit"]])
+    return Response(
+        content="\ufeff" + buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="grand_livre_{account_code}_{fiscal_period_id}.csv"'},
+    )
