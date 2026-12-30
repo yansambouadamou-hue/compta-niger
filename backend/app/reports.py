@@ -51,133 +51,136 @@ def get_ledger(
     account_code: str = Query(..., min_length=1, max_length=20),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
-    db: Session = Depends(lambda: None),
     _user=Depends(require_accounting_reader),
 ):
     code = account_code.strip()
-
-    label_row = db.execute(
-        text(
-            """
-            SELECT COALESCE(label, :code) AS label
-            FROM syscohada_accounts
-            WHERE code = :code
-            LIMIT 1
-            """
-        ),
-        {"code": code},
-    ).mappings().first()
-    account_label = str(label_row["label"]) if label_row else code
-
-    opening_balance = 0
-    if date_from is not None:
-        open_row = db.execute(
-            text(
-                """
-                SELECT
-                    COALESCE(SUM(l.debit_xof), 0)::bigint - COALESCE(SUM(l.credit_xof), 0)::bigint AS net_xof
-                FROM journal_entry_lines l
-                INNER JOIN journal_entries e ON e.id = l.entry_id
-                WHERE e.fiscal_period_id = :fiscal_period_id
-                  AND e.status = 'POSTED'
-                  AND l.account_code = :account_code
-                  AND e.entry_date < :date_from
-                """
-            ),
-            {
-                "fiscal_period_id": fiscal_period_id,
-                "account_code": code,
-                "date_from": date_from,
-            },
-        ).mappings().one()
-        opening_balance = int(open_row["net_xof"])
-
-    sql = """
-        SELECT
-            e.id::text AS entry_id,
-            e.entry_date,
-            e.journal_code,
-            e.reference,
-            COALESCE(NULLIF(l.label, ''), e.description, '') AS label,
-            COALESCE(l.debit_xof, 0)::bigint AS debit_xof,
-            COALESCE(l.credit_xof, 0)::bigint AS credit_xof
-        FROM journal_entry_lines l
-        INNER JOIN journal_entries e
-            ON e.id = l.entry_id
-        WHERE e.fiscal_period_id = :fiscal_period_id
-          AND e.status = 'POSTED'
-          AND l.account_code = :account_code
-          AND (:date_from IS NULL OR e.entry_date >= :date_from)
-          AND (:date_to IS NULL OR e.entry_date <= :date_to)
-        ORDER BY e.entry_date ASC, e.id ASC
-    """
-
-    rows = db.execute(
-        text(sql),
-        {
-            "fiscal_period_id": fiscal_period_id,
-            "account_code": code,
-            "date_from": date_from,
-            "date_to": date_to,
-        },
-    ).mappings().all()
-
-    running = opening_balance
-    total_debit = 0
-    total_credit = 0
-    movements: list[LedgerMovement] = []
-
-    for r in rows:
-        debit = int(r["debit_xof"])
-        credit = int(r["credit_xof"])
-        total_debit += debit
-        total_credit += credit
-        running += debit - credit
-
-        if running > 0:
-            side: Literal["DEBIT", "CREDIT", "BALANCED"] = "DEBIT"
-        elif running < 0:
-            side = "CREDIT"
-        else:
-            side = "BALANCED"
-
-        movements.append(
-            LedgerMovement(
-                entry_id=str(r["entry_id"]),
-                entry_date=r["entry_date"],
-                journal_code=str(r["journal_code"]),
-                reference=r["reference"],
-                label=str(r["label"]),
-                debit_xof=debit,
-                credit_xof=credit,
-                running_balance_xof=running,
-                running_side=side,
-            )
+    conn = _open_pg_conn()
+    if conn is None:
+        return LedgerResponse(
+            fiscal_period_id=fiscal_period_id,
+            account_code=code,
+            account_label=code,
+            status="POSTED",
+            opening_balance_xof=0,
+            total_debit_xof=0,
+            total_credit_xof=0,
+            closing_balance_xof=0,
+            closing_side="BALANCED",
+            movements=[],
         )
 
-    if running > 0:
-        closing_side: Literal["DEBIT", "CREDIT", "BALANCED"] = "DEBIT"
-    elif running < 0:
-        closing_side = "CREDIT"
-    else:
-        closing_side = "BALANCED"
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(name, %s) AS label FROM accounts WHERE code = %s LIMIT 1",
+                (code, code),
+            )
+            acc = cur.fetchone()
+            account_label = str(acc["label"]) if acc else code
 
-    return LedgerResponse(
-        fiscal_period_id=fiscal_period_id,
-        account_code=code,
-        account_label=account_label,
-        status="POSTED",
-        opening_balance_xof=opening_balance,
-        total_debit_xof=total_debit,
-        total_credit_xof=total_credit,
-        closing_balance_xof=running,
-        closing_side=closing_side,
-        movements=movements,
-    )
+            opening_balance = 0
+            if date_from is not None:
+                cur.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(jl.debit_xof), 0)::bigint - COALESCE(SUM(jl.credit_xof), 0)::bigint AS net_xof
+                    FROM journal_lines jl
+                    JOIN journal_entries je ON je.id = jl.entry_id
+                    JOIN accounts a ON a.id = jl.account_id
+                    WHERE je.fiscal_period_id = %s
+                      AND je.status = 'POSTED'
+                      AND a.code = %s
+                      AND je.entry_date < %s
+                    """,
+                    (fiscal_period_id, code, date_from),
+                )
+                open_row = cur.fetchone()
+                opening_balance = int(open_row["net_xof"] or 0) if open_row else 0
 
+            sql = """
+                SELECT
+                    je.id::text AS entry_id,
+                    je.entry_date,
+                    COALESCE(j.code, '') AS journal_code,
+                    je.reference,
+                    COALESCE(NULLIF(jl.label, ''), je.description, '') AS label,
+                    COALESCE(jl.debit_xof, 0)::bigint AS debit_xof,
+                    COALESCE(jl.credit_xof, 0)::bigint AS credit_xof
+                FROM journal_lines jl
+                JOIN journal_entries je ON je.id = jl.entry_id
+                JOIN accounts a ON a.id = jl.account_id
+                LEFT JOIN journals j ON j.id = je.journal_id
+                WHERE je.fiscal_period_id = %s
+                  AND je.status = 'POSTED'
+                  AND a.code = %s
+            """
+            params = [fiscal_period_id, code]
+            if date_from is not None:
+                sql += " AND je.entry_date >= %s"
+                params.append(date_from)
+            if date_to is not None:
+                sql += " AND je.entry_date <= %s"
+                params.append(date_to)
+            sql += " ORDER BY je.entry_date ASC, je.id ASC, jl.id ASC"
 
+            cur.execute(sql, params)
+            rows = cur.fetchall()
 
+        running = opening_balance
+        total_debit = 0
+        total_credit = 0
+        movements: list[LedgerMovement] = []
 
+        for r in rows:
+            debit = int(r["debit_xof"] or 0)
+            credit = int(r["credit_xof"] or 0)
+            total_debit += debit
+            total_credit += credit
+            running += debit - credit
+
+            if running > 0:
+                side: Literal["DEBIT", "CREDIT", "BALANCED"] = "DEBIT"
+            elif running < 0:
+                side = "CREDIT"
+            else:
+                side = "BALANCED"
+
+            movements.append(
+                LedgerMovement(
+                    entry_id=str(r["entry_id"]),
+                    entry_date=r["entry_date"],
+                    journal_code=str(r["journal_code"] or ""),
+                    reference=r["reference"],
+                    label=str(r["label"] or ""),
+                    debit_xof=debit,
+                    credit_xof=credit,
+                    running_balance_xof=abs(running),
+                    running_side=side,
+                )
+            )
+
+        closing_balance = abs(running)
+        if running > 0:
+            closing_side: Literal["DEBIT", "CREDIT", "BALANCED"] = "DEBIT"
+        elif running < 0:
+            closing_side = "CREDIT"
+        else:
+            closing_side = "BALANCED"
+
+        return LedgerResponse(
+            fiscal_period_id=fiscal_period_id,
+            account_code=code,
+            account_label=account_label,
+            status="POSTED",
+            opening_balance_xof=opening_balance,
+            total_debit_xof=total_debit,
+            total_credit_xof=total_credit,
+            closing_balance_xof=closing_balance,
+            closing_side=closing_side,
+            movements=movements,
+        )
+    finally:
+        conn.close()
 
 def _open_pg_conn():
     import os
