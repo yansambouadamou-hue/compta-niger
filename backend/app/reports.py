@@ -212,3 +212,51 @@ def get_ledger_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="ledger_{account_code}_{fiscal_period_id}.csv"'},
     )
+
+
+@router.get("/trial-balance")
+def get_trial_balance(
+    fiscal_period_id: int,
+    class_filter: int | None = None,
+    account_prefix: str | None = None,
+    current_user=Depends(require_accounting_reader),
+):
+    from sqlalchemy import text
+    db = getattr(current_user, "db", None)
+    rows = []
+    if db is not None:
+        sql = """
+            SELECT
+                account_code,
+                COALESCE(MAX(account_label), '') AS account_label,
+                COALESCE(SUM(debit), 0) AS total_debit,
+                COALESCE(SUM(credit), 0) AS total_credit
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            WHERE je.fiscal_period_id = :period_id
+        """
+        params = {"period_id": fiscal_period_id}
+        if class_filter is not None:
+            sql += " AND LEFT(account_code, 1) = :cls"
+            params["cls"] = str(class_filter)
+        if account_prefix and account_prefix.strip():
+            sql += " AND account_code LIKE :prefix"
+            params["prefix"] = account_prefix.strip() + "%"
+        sql += " GROUP BY account_code ORDER BY account_code"
+        try:
+            res = db.execute(text(sql), params).mappings().all()
+            for r in res:
+                d = float(r["total_debit"] or 0)
+                c = float(r["total_credit"] or 0)
+                diff = d - c
+                rows.append({
+                    "account_code": r["account_code"],
+                    "account_label": r["account_label"],
+                    "debit": d,
+                    "credit": c,
+                    "debit_balance": diff if diff > 0 else 0.0,
+                    "credit_balance": -diff if diff < 0 else 0.0,
+                })
+        except Exception:
+            rows = []
+    return {"fiscal_period_id": fiscal_period_id, "items": rows}
