@@ -15,7 +15,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://compta-niger-web.pages.dev",
-        "https://5e16587c.compta-niger-web.pages.dev",
+        "https://5ff1900a.compta-niger-web.pages.dev",
         "http://localhost:8081",
     ],
     allow_credentials=True,
@@ -49,6 +49,23 @@ class EntryCreateIn(BaseModel):
     reference: Optional[str] = None
     description: str
     lines: List[LineIn]
+
+class LetterRequestIn(BaseModel):
+    line_ids: List[str]
+    letter_code: Optional[str] = None
+
+def _next_entry_number(cur, journal_id: int, journal_code: str, year: int = 2026) -> str:
+    cur.execute("SELECT id FROM journals WHERE id = %s FOR UPDATE", (journal_id,))
+    cur.execute(
+        """
+        SELECT COUNT(*) AS cnt
+        FROM journal_entries
+        WHERE journal_id = %s AND status = 'POSTED' AND entry_number LIKE %s
+        """,
+        (journal_id, f"{journal_code}-{year}-%"),
+    )
+    seq = cur.fetchone()["cnt"] + 1
+    return f"{journal_code}-{year}-{seq:04d}"
 
 @app.get("/health")
 def health():
@@ -140,22 +157,23 @@ def create_entry(data: EntryCreateIn, user=Depends(require_roles("ADMIN", "CHEF_
 @app.post("/entries/{entry_id}/post")
 def post_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPTABLE"))):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT status, journal_id, fiscal_period_id FROM journal_entries WHERE id = %s FOR UPDATE", (entry_id,))
+        cur.execute(
+            "SELECT status, journal_id, fiscal_period_id FROM journal_entries WHERE id::text = %s FOR UPDATE",
+            (entry_id,),
+        )
         e = cur.fetchone()
         if not e or e["status"] != "DRAFT":
             raise HTTPException(status_code=400, detail="Écriture introuvable ou déjà validée")
 
         cur.execute("SELECT code FROM journals WHERE id = %s", (e["journal_id"],))
         j_code = cur.fetchone()["code"]
-        cur.execute("SELECT COUNT(*) AS cnt FROM journal_entries WHERE journal_id = %s AND status = 'POSTED'", (e["journal_id"],))
-        seq = cur.fetchone()["cnt"] + 1
-        entry_number = f"{j_code}-2026-{seq:04d}"
+        entry_number = _next_entry_number(cur, e["journal_id"], j_code)
 
         cur.execute(
             """
             UPDATE journal_entries
             SET status = 'POSTED', entry_number = %s, posted_by = %s, posted_at = NOW()
-            WHERE id = %s
+            WHERE id::text = %s
             """,
             (entry_number, user["id"], entry_id),
         )
@@ -165,6 +183,7 @@ def post_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPTABL
         )
         conn.commit()
         return {"id": entry_id, "entry_number": entry_number, "status": "POSTED"}
+
 @app.get("/entries")
 def list_entries(
     reference: Optional[str] = None,
@@ -202,7 +221,6 @@ def list_entries(
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(sql, params)
         return cur.fetchall()
-
 
 @app.post("/entries/{entry_id}/reverse")
 def reverse_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPTABLE"))):
@@ -281,12 +299,7 @@ def reverse_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPT
                 (rev_id, ln["account_id"], ln["label"], ln["credit_xof"], ln["debit_xof"]),
             )
 
-        cur.execute(
-            "SELECT COUNT(*) AS cnt FROM journal_entries WHERE journal_id = %s AND status = 'POSTED'",
-            (src["journal_id"],),
-        )
-        seq = cur.fetchone()["cnt"] + 1
-        entry_number = f"{src['journal_code']}-2026-{seq:04d}"
+        entry_number = _next_entry_number(cur, src["journal_id"], src["journal_code"])
 
         cur.execute(
             """
@@ -308,4 +321,74 @@ def reverse_entry(entry_id: str, user=Depends(require_roles("ADMIN", "CHEF_COMPT
             "reference": ext_ref,
             "status": "POSTED",
         }
+
+@app.post("/entries/letter")
+def letter_lines(data: LetterRequestIn, user=Depends(require_roles("ADMIN", "CHEF_COMPTABLE"))):
+    if data.letter_code and len(data.line_ids) < 2:
+        raise HTTPException(status_code=400, detail="Au moins 2 lignes sont requises pour lettrer")
+    if not data.line_ids:
+        raise HTTPException(status_code=400, detail="Aucune ligne sélectionnée")
+
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                jl.id::text AS id,
+                jl.debit_xof,
+                jl.credit_xof,
+                jl.letter_code,
+                je.status,
+                a.code AS account_code
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.id = jl.account_id
+            WHERE jl.id::text = ANY(%s)
+            FOR UPDATE OF jl
+            """,
+            (data.line_ids,),
+        )
+        rows = cur.fetchall()
+        if len(rows) != len(data.line_ids):
+            raise HTTPException(status_code=404, detail="Certaines lignes sont introuvables")
+
+        if any(r["status"] != "POSTED" for r in rows):
+            raise HTTPException(status_code=409, detail="Seules des lignes POSTED peuvent être lettrées")
+
+        if any(not (r["account_code"].startswith("401") or r["account_code"].startswith("411")) for r in rows):
+            raise HTTPException(status_code=400, detail="Le lettrage est réservé aux comptes de tiers (401 / 411)")
+
+        if data.letter_code:
+            total_debit = sum(int(r["debit_xof"] or 0) for r in rows)
+            total_credit = sum(int(r["credit_xof"] or 0) for r in rows)
+            if total_debit == 0 or total_debit != total_credit:
+                raise HTTPException(status_code=400, detail="Impossible de lettrer : Débit != Crédit")
+            code = data.letter_code.strip().upper()
+            cur.execute(
+                """
+                UPDATE journal_lines
+                SET letter_code = %s, lettered_at = NOW()
+                WHERE id::text = ANY(%s)
+                """,
+                (code, data.line_ids),
+            )
+            action = "LINES_LETTERED"
+        else:
+            code = None
+            cur.execute(
+                """
+                UPDATE journal_lines
+                SET letter_code = NULL, lettered_at = NULL
+                WHERE id::text = ANY(%s)
+                """,
+                (data.line_ids,),
+            )
+            action = "LINES_UNLETTERED"
+
+        cur.execute(
+            "INSERT INTO audit_logs (user_id, action, entity_type, entity_id) VALUES (%s, %s, %s, %s)",
+            (user["id"], action, "journal_lines", ",".join(data.line_ids[:5])),
+        )
+        conn.commit()
+        return {"updated": len(rows), "letter_code": code, "status": action}
+
 app.include_router(reports_router)
